@@ -23,6 +23,7 @@ RUN go build -o /tmp/netstats ./cmd/netstats
 
 # Pull all binaries into a second stage deploy alpine container
 FROM alpine:latest
+LABEL org.opencontainers.image.source="https://github.com/gochain/netstats"
 
 RUN apk add --no-cache ca-certificates
 COPY --from=builder /tmp/netstats /usr/local/bin/netstats
