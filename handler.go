@@ -49,10 +49,6 @@ func NewHandler(lgr *zap.Logger) *Handler {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == "/" {
-		r.URL.Path = "/index.html"
-	}
-
 	switch strings.TrimSuffix(r.URL.Path, "/") {
 	case "/api":
 		h.handleAPI(w, r)

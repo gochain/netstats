@@ -325,6 +325,25 @@ func TestHandler(t *testing.T) {
 		}
 	})
 
+	t.Run("RootDoesNotRedirectLoop", func(t *testing.T) {
+		s := NewServer(t)
+		defer s.Close()
+
+		client := &http.Client{
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+		resp, err := client.Get(s.URL + "/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusMovedPermanently || resp.StatusCode == http.StatusFound {
+			t.Fatalf("unexpected redirect %d -> %q for GET /", resp.StatusCode, resp.Header.Get("Location"))
+		}
+	})
+
 	t.Run("ExternalMultipleBlocks", func(t *testing.T) {
 		s := NewServer(t)
 		defer s.Close()
