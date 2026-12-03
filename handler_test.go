@@ -3,9 +3,11 @@ package netstats_test
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"go.uber.org/zap/zaptest"
 
@@ -167,6 +169,191 @@ func TestHandler(t *testing.T) {
 			t.Fatal(err)
 		} else if diff := cmp.Diff(string(buf), `{"action":"stats","data":{"id":"node1","stats":{"active":true,"mining":false,"syncing":true,"hashrate":0,"peers":14,"gasPrice":2000000000,"uptime":100,"pending":0,"latency":"0","propagationAvg":0}}}`); diff != "" {
 			t.Fatalf(diff)
+		}
+	})
+
+	t.Run("MalformedClientPong", func(t *testing.T) {
+		s := NewServer(t)
+		defer s.Close()
+
+		primusConn := s.MustDial("/primus")
+		defer primusConn.Close()
+		skipPrimusInit(t, primusConn)
+
+		// Malformed client-pong payloads must not panic the server or drop the socket.
+		for _, payload := range []string{
+			`{"emit":["client-pong","not-an-object"]}`,
+			`{"emit":["client-pong",{}]}`,
+			`{"emit":["client-pong",{"serverTime":"not-a-number"}]}`,
+		} {
+			if err := primusConn.WriteMessage(websocket.TextMessage, []byte(payload)); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Follow up with a valid client-pong and verify we get a client-latency reply.
+		if err := primusConn.WriteMessage(websocket.TextMessage, []byte(`{"emit":["client-pong",{"serverTime":946684799000}]}`)); err != nil {
+			t.Fatal(err)
+		}
+		_ = primusConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, buf, err := primusConn.ReadMessage(); err != nil {
+			t.Fatal(err)
+		} else if diff := cmp.Diff(string(buf), `{"emit":["client-latency",{"latency":500}]}`+"\n"); diff != "" {
+			t.Fatalf(diff)
+		}
+	})
+
+	t.Run("CFConnectingIP", func(t *testing.T) {
+		s := NewServer(t)
+		defer s.Close()
+		s.DB.Strict = true
+		s.DB.Trusted = netstats.TrustedByIP{
+			"203.0.113.10": &netstats.Trusted{
+				Geo: netstats.Geo{City: "Valdosta", Country: "US"},
+			},
+		}
+
+		hdr := http.Header{}
+		hdr.Set("CF-Connecting-IP", "203.0.113.10")
+		hdr.Set("X-Forwarded-For", "198.51.100.99")
+		u := strings.Replace(s.URL+"/api", "http://", "ws://", 1)
+		apiConn, _, err := websocket.DefaultDialer.Dial(u, hdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer apiConn.Close()
+
+		if err := apiConn.WriteMessage(websocket.TextMessage, []byte(`{"emit":["hello",{"id":"cfnode","secret":"SECRET"}]}`)); err != nil {
+			t.Fatal(err)
+		} else if _, buf, err := apiConn.ReadMessage(); err != nil {
+			t.Fatal(err)
+		} else if string(buf) != `{"emit":["ready"]}` {
+			t.Fatalf("unexpected response: %s", buf)
+		}
+
+		node, err := s.DB.FindNodeByID(ctx, "cfnode")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if node.Info.IP != "203.0.113.10" {
+			t.Fatalf("expected IP from CF-Connecting-IP, got %q", node.Info.IP)
+		}
+
+		// Malformed CF-Connecting-IP should fall back to X-Forwarded-For/realip.
+		hdrBad := http.Header{}
+		hdrBad.Set("CF-Connecting-IP", "not-an-ip, 1.2.3.4")
+		hdrBad.Set("X-Forwarded-For", "203.0.113.10")
+		apiConn2, _, err := websocket.DefaultDialer.Dial(u, hdrBad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer apiConn2.Close()
+
+		if err := apiConn2.WriteMessage(websocket.TextMessage, []byte(`{"emit":["hello",{"id":"cfnode2","secret":"SECRET"}]}`)); err != nil {
+			t.Fatal(err)
+		} else if _, buf, err := apiConn2.ReadMessage(); err != nil {
+			t.Fatal(err)
+		} else if string(buf) != `{"emit":["ready"]}` {
+			t.Fatalf("unexpected response: %s", buf)
+		}
+
+		node2, err := s.DB.FindNodeByID(ctx, "cfnode2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if node2.Info.IP != "203.0.113.10" {
+			t.Fatalf("expected fallback IP from X-Forwarded-For, got %q", node2.Info.IP)
+		}
+	})
+
+	t.Run("MissingHistoryOnly", func(t *testing.T) {
+		s := NewServer(t)
+		defer s.Close()
+
+		apiConn := s.MustDial("/api")
+		defer apiConn.Close()
+		if err := apiConn.WriteMessage(websocket.TextMessage, []byte(`{"emit":["hello",{"id":"node1","secret":"SECRET"}]}`)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := apiConn.ReadMessage(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Seed blocks 1 and 3 (gap at block 2, and block 0).
+		if err := s.DB.AddBlocks(ctx, "node1", []*netstats.Block{
+			{Number: 1, Hash: "0x01", ParentHash: "0x00"},
+			{Number: 3, Hash: "0x03", ParentHash: "0x02"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := apiConn.WriteMessage(websocket.TextMessage, []byte(`{"emit":["latency",{"id":"node1","latency":"12"}]}`)); err != nil {
+			t.Fatal(err)
+		}
+		_ = apiConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, buf, err := apiConn.ReadMessage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff := cmp.Diff(string(buf), `{"emit":["history",{"max":2,"min":0,"list":[2,0]}]}`+"\n"); diff != "" {
+			t.Fatalf(diff)
+		}
+
+		// Fill the missing blocks and advance clock past HistoryRequestInterval:
+		// server should NOT emit another history request.
+		if err := s.DB.AddBlocks(ctx, "node1", []*netstats.Block{
+			{Number: 0, Hash: "0x00"},
+			{Number: 2, Hash: "0x02", ParentHash: "0x01"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		s.DB.Now = s.DB.Now.Add(3 * time.Minute)
+		if err := apiConn.WriteMessage(websocket.TextMessage, []byte(`{"emit":["latency",{"id":"node1","latency":"10"}]}`)); err != nil {
+			t.Fatal(err)
+		}
+		if err := apiConn.WriteMessage(websocket.TextMessage, []byte(`{"emit":["node-ping",{}]}`)); err != nil {
+			t.Fatal(err)
+		}
+		_ = apiConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, buf, err = apiConn.ReadMessage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Next message must be node-pong, proving no redundant history request was sent.
+		if diff := cmp.Diff(string(buf), `{"emit":["node-pong",{}]}`+"\n"); diff != "" {
+			t.Fatalf(diff)
+		}
+	})
+
+	t.Run("ExternalMultipleBlocks", func(t *testing.T) {
+		s := NewServer(t)
+		defer s.Close()
+
+		if _, err := s.DB.CreateNodeIfNotExists(ctx, &netstats.Node{ID: "node1"}); err != nil {
+			t.Fatal(err)
+		}
+
+		extConn := s.MustDial("/external")
+		defer extConn.Close()
+
+		for _, num := range []int{10, 11} {
+			if err := s.DB.AddBlock(ctx, "node1", &netstats.Block{
+				Number:          num,
+				TotalDifficulty: num * 10,
+				Hash:            string(rune('a' + num)),
+				ParentHash:      string(rune('a' + num - 1)),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			_ = extConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			_, buf, err := extConn.ReadMessage()
+			if err != nil {
+				t.Fatalf("failed reading block %d from /external: %v", num, err)
+			}
+			want := `{"action":"lastBlock","number":` + string([]byte{byte('0' + num/10), byte('0' + num%10)}) + `}`
+			if string(buf) != want {
+				t.Fatalf("got %s, want %s", buf, want)
+			}
 		}
 	})
 }

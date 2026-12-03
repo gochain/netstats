@@ -749,6 +749,111 @@ func TestDB_SetInactive(t *testing.T) {
 	})
 }
 
+func TestDB_MissingBlockNumbers(t *testing.T) {
+	db := NewDB(t)
+	if _, err := db.CreateNodeIfNotExists(ctx, &netstats.Node{ID: "X"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := db.MissingBlockNumbers(ctx); len(got) != 0 {
+		t.Fatalf("expected no missing blocks when empty, got %v", got)
+	}
+
+	if err := db.AddBlocks(ctx, "X", []*netstats.Block{
+		{Number: 100, Hash: "0x100"},
+		{Number: 102, Hash: "0x102"},
+		{Number: 103, Hash: "0x103"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	missing := db.MissingBlockNumbers(ctx)
+	if len(missing) == 0 || missing[0] != 101 {
+		t.Fatalf("expected first missing block 101, got %v", missing)
+	}
+	for _, n := range missing {
+		if n == 100 || n == 102 || n == 103 {
+			t.Fatalf("present block %d returned as missing: %v", n, missing)
+		}
+	}
+}
+
+func TestDB_DuplicateBlockSkipsChartNotify(t *testing.T) {
+	db := NewDB(t)
+	if _, err := db.CreateNodeIfNotExists(ctx, &netstats.Node{ID: "X"}); err != nil {
+		t.Fatal(err)
+	}
+	blk := &netstats.Block{Number: 1, TotalDifficulty: 10, Hash: "0x01", ParentHash: "0x00"}
+	if err := db.AddBlock(ctx, "X", blk); err != nil {
+		t.Fatal(err)
+	}
+	ch := db.ChartNotify()
+	if err := db.AddBlock(ctx, "X", blk); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ch:
+		t.Fatal("expected duplicate block from same node not to trigger chart notification")
+	default:
+	}
+}
+
+func TestDB_ChartMinersAndTxCountFallback(t *testing.T) {
+	db := NewDB(t)
+	if _, err := db.CreateNodeIfNotExists(ctx, &netstats.Node{ID: "X"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build 40 linked blocks across 4 miners:
+	// m1: 20 blocks, m2: 12 blocks, m3: 5 blocks, m4: 3 blocks.
+	miners := make([]string, 0, netstats.MaxHistory)
+	for i := 0; i < 20; i++ {
+		miners = append(miners, "0x1111")
+	}
+	for i := 0; i < 12; i++ {
+		miners = append(miners, "0x2222")
+	}
+	for i := 0; i < 5; i++ {
+		miners = append(miners, "0x3333")
+	}
+	for i := 0; i < 3; i++ {
+		miners = append(miners, "0x4444")
+	}
+
+	for i := 0; i < netstats.MaxHistory; i++ {
+		db.Now = db.Now.Add(5 * time.Second)
+		if err := db.AddBlock(ctx, "X", &netstats.Block{
+			Number:           i + 1,
+			TotalDifficulty:  (i + 1) * 10,
+			Hash:             fmt.Sprintf("0x%04x", i+1),
+			ParentHash:       fmt.Sprintf("0x%04x", i),
+			Miner:            miners[i],
+			TransactionCount: 7, // empty Transactions slice tests fallback
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	chart := db.Chart()
+	wantMiners := []*netstats.ChartMiner{
+		{Miner: "0x1111", Blocks: 20},
+		{Miner: "0x2222", Blocks: 12},
+	}
+	if diff := cmp.Diff(chart.Miners, wantMiners); diff != "" {
+		t.Fatalf("unexpected top miners:\n%s", diff)
+	}
+	if chart.Transactions[netstats.MaxHistory-1] != 7 {
+		t.Fatalf("expected tx count fallback 7, got %d", chart.Transactions[netstats.MaxHistory-1])
+	}
+
+	// Verify index 0 of propagation history is populated (not skipped by > 0).
+	node, err := db.FindNodeByID(ctx, "X")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if node.History[0] != 0 {
+		t.Fatalf("expected History[0] to be 0 (not -1), got %d", node.History[0])
+	}
+}
+
 // DB is a test wrapper for netstats.DB that allows mocking of current time.
 type DB struct {
 	*netstats.DB

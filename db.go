@@ -251,8 +251,11 @@ func (db *DB) AddBlock(ctx context.Context, nodeID string, block *Block) error {
 
 	bestBlockNumber := db.bestBlockNumber()
 
-	db.addBlock(ctx, block)
-	db.addBlockPropagation(ctx, block.Hash, nodeID, now)
+	blockAdded := db.addBlock(ctx, block)
+	propAdded := db.addBlockPropagation(ctx, block.Hash, nodeID, now)
+	if !blockAdded && !propAdded {
+		return nil
+	}
 	db.trim()
 
 	// If there is a higher block number then notify clients.
@@ -287,14 +290,25 @@ func (db *DB) AddBlocks(ctx context.Context, nodeID string, blocks []*Block) err
 	bestBlockNumber := db.bestBlockNumber()
 
 	now := db.Now()
+	var changed bool
 	for _, block := range blocks {
+		if block == nil {
+			continue
+		}
 		block.Trusted = node.Trusted
 		block.Arrived, block.Received = now, now
 
-		db.addBlock(ctx, block)
-		db.addBlockPropagation(ctx, block.Hash, nodeID, now)
-		db.trim()
+		if db.addBlock(ctx, block) {
+			changed = true
+		}
+		if db.addBlockPropagation(ctx, block.Hash, nodeID, now) {
+			changed = true
+		}
 	}
+	if !changed {
+		return nil
+	}
+	db.trim()
 
 	// If there is a higher block number then notify clients.
 	if db.bestBlockNumber() > bestBlockNumber {
@@ -353,10 +367,40 @@ func (db *DB) MinBlockNumber(ctx context.Context) int {
 	return db.minBlockNumber()
 }
 
+// MissingBlockNumbers returns block numbers in [max-MaxHistory, max] in descending
+// order that are not currently stored in db.blocks.
+func (db *DB) MissingBlockNumbers(ctx context.Context) []int {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+
+	maxBlock := db.maxBlockNumber()
+	if maxBlock <= 0 {
+		return nil
+	}
+	minBlock := maxBlock - MaxHistory
+	if minBlock < 0 {
+		minBlock = 0
+	}
+
+	present := make(map[int]struct{}, len(db.blocks))
+	for _, b := range db.blocks {
+		present[b.Number] = struct{}{}
+	}
+
+	var missing []int
+	for n := maxBlock; n >= minBlock; n-- {
+		if _, ok := present[n]; !ok {
+			missing = append(missing, n)
+		}
+	}
+	return missing
+}
+
 // addBlock adds the block to the database if it hasn't been added yet.
-func (db *DB) addBlock(ctx context.Context, block *Block) {
+// Returns true if the block was newly inserted.
+func (db *DB) addBlock(ctx context.Context, block *Block) bool {
 	if _, ok := db.blocks[block.Hash]; ok {
-		return
+		return false
 	}
 
 	// Clone block and initialize fields.
@@ -370,15 +414,17 @@ func (db *DB) addBlock(ctx context.Context, block *Block) {
 	}
 
 	db.blocks[block.Hash] = block
+	return true
 }
 
 // addBlockPropagation adds node propagation information for a given block.
-func (db *DB) addBlockPropagation(ctx context.Context, hash, nodeID string, received int64) {
+// Returns true if a new propagation entry was recorded.
+func (db *DB) addBlockPropagation(ctx context.Context, hash, nodeID string, received int64) bool {
 	// Exit if node propagation already exists.
 	propagations := db.propagations[hash]
 	for i := range propagations {
 		if propagations[i].NodeID == nodeID {
-			return
+			return false
 		}
 	}
 
@@ -398,14 +444,19 @@ func (db *DB) addBlockPropagation(ctx context.Context, hash, nodeID string, rece
 
 	// Update propagation list.
 	db.propagations[hash] = propagations
+	return true
 }
 
 func (db *DB) bestBlockchain() *Blockchain {
 	bc := NewBlockchain()
 	bc.networkName = db.networkName
 	for block := db.bestBlock(); block != nil && bc.Len() <= MaxHistory; block = db.blocks[block.ParentHash] {
-		bc.blocks = append([]*Block{block}, bc.blocks...)
-		bc.propagations = append([][]*Propagation{db.propagations[block.Hash]}, bc.propagations...)
+		bc.blocks = append(bc.blocks, block)
+		bc.propagations = append(bc.propagations, db.propagations[block.Hash])
+	}
+	for i, j := 0, len(bc.blocks)-1; i < j; i, j = i+1, j-1 {
+		bc.blocks[i], bc.blocks[j] = bc.blocks[j], bc.blocks[i]
+		bc.propagations[i], bc.propagations[j] = bc.propagations[j], bc.propagations[i]
 	}
 	bc.Trim(MaxHistory)
 	return bc

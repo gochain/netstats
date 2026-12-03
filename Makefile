@@ -16,7 +16,8 @@ release: docker
 	./release.sh
 
 generate:
-	mkdir -p dist
-	cd dist && genesis -pkg assets -o ../assets/assets.gen.go index.html css fonts images js
+	mkdir -p dist assets/dist
+	rm -rf assets/dist/*
+	cp -r dist/index.html dist/css dist/fonts dist/images dist/js assets/dist/
 
 .PHONY: default generate test build docker docker-test release run

@@ -61,6 +61,13 @@ func (b *Block) Clone() *Block {
 	return &other
 }
 
+func (b *Block) txCount() int {
+	if len(b.Transactions) > 0 {
+		return len(b.Transactions)
+	}
+	return b.TransactionCount
+}
+
 // CompareBlocks compares two blocks by difficulty, number, & gas used.
 // Returns 0 if a==b, -1 if a < b, and +1 if a > b.
 func CompareBlocks(a, b *Block) int {
@@ -460,7 +467,7 @@ func (bc *Blockchain) NodePropagation(id string) []int64 {
 		if propagation == nil {
 			continue
 		}
-		if i := MaxPeerPropagation - 1 - bestBlock + bc.blocks[i].Number; i > 0 && i < len(history) {
+		if i := MaxPeerPropagation - 1 - bestBlock + bc.blocks[i].Number; i >= 0 && i < len(history) {
 			history[i] = propagation.Propagation
 		}
 	}
@@ -551,10 +558,11 @@ func (bc *Blockchain) Chart() *Chart {
 	var transactionCount int
 	for i := 0; i < bc.Len() && i < MaxHistory; i++ {
 		block := bc.blocks[i]
+		txs := block.txCount()
 
 		var transactionRate int
-		if len(block.Transactions) > 0 && block.Time > 0 {
-			transactionRate = int(float64(len(block.Transactions)) / (float64(block.Time) / 1000.0))
+		if txs > 0 && block.Time > 0 {
+			transactionRate = int(float64(txs) / (float64(block.Time) / 1000.0))
 		}
 
 		pos := MaxHistory - bc.Len() + i
@@ -562,13 +570,13 @@ func (bc *Blockchain) Chart() *Chart {
 		chart.BlockTime[pos] = float64(block.Time) / 1000.0
 		chart.Difficulty[pos] = strconv.Itoa(block.Difficulty)
 		chart.Uncles[pos] = len(block.Uncles)
-		chart.Transactions[pos] = len(block.Transactions)
+		chart.Transactions[pos] = txs
 		chart.TransactionRate[pos] = strconv.Itoa(transactionRate)
 		chart.GasSpending[pos] = block.GasUsed
 		chart.GasLimit[pos] = block.GasLimit
 
 		sumTime += block.Time
-		transactionCount += len(block.Transactions)
+		transactionCount += txs
 	}
 
 	chart.AvgBlockTime = bc.AvgBlockTime()
@@ -618,10 +626,15 @@ func (bc *Blockchain) MinersCount() []*ChartMiner {
 	for miner, count := range m {
 		a = append(a, &ChartMiner{Miner: miner, Blocks: count})
 	}
-	sort.Slice(a, func(i, j int) bool { return a[i].Blocks > a[j].Blocks })
+	sort.Slice(a, func(i, j int) bool {
+		if a[i].Blocks != a[j].Blocks {
+			return a[i].Blocks > a[j].Blocks
+		}
+		return a[i].Miner < a[j].Miner
+	})
 
 	if len(a) > 2 {
-		a = a[2:]
+		a = a[:2]
 	}
 	return a
 }

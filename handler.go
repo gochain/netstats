@@ -3,7 +3,10 @@ package netstats
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -18,6 +21,8 @@ import (
 
 const (
 	HistoryRequestInterval = int64((2 * time.Minute) / time.Millisecond)
+	WriteTimeout           = 5 * time.Second
+	MaxMessageSize         = 4 << 20 // 4 MiB
 )
 
 type Handler struct {
@@ -149,7 +154,7 @@ func (h *Handler) handleAPI(w http.ResponseWriter, r *http.Request) {
 			node := NewNode(h.DB.Now())
 			node.ID = data.ID
 			node.Info = data.Info
-			node.Info.IP = realip.FromRequest(r)
+			node.Info.IP = clientIP(r)
 			node.Stats.Latency = data.Latency
 
 			if id, err := h.DB.CreateNodeIfNotExists(r.Context(), node); err != nil {
@@ -300,24 +305,20 @@ func (h *Handler) handleAPI(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
-			// Request history if not requested recently.
-			maxBlockNumber := h.DB.MaxBlockNumber(r.Context())
-			if d := h.DB.Now() - lastHistoryRequestTime; d > HistoryRequestInterval && maxBlockNumber > 0 {
-				lastHistoryRequestTime = h.DB.Now()
-
-				minBlockNumber := maxBlockNumber - MaxHistory
-				if minBlockNumber < 0 {
-					minBlockNumber = 0
-				}
-				if err := emit(conn, "history", RequestHistoryMessageData{
-					Max:  maxBlockNumber,
-					Min:  minBlockNumber,
-					List: reverseIntSliceRange(maxBlockNumber, minBlockNumber),
-				}); IsUnexpectedCloseError(err) {
-					return
-				} else if err != nil {
-					lgr.Error("API: failed to emit history request", zap.Error(err))
-					return
+			// Request only missing history blocks if not requested recently.
+			if d := h.DB.Now() - lastHistoryRequestTime; d > HistoryRequestInterval {
+				if missing := h.DB.MissingBlockNumbers(r.Context()); len(missing) > 0 {
+					lastHistoryRequestTime = h.DB.Now()
+					if err := emit(conn, "history", RequestHistoryMessageData{
+						Max:  missing[0],
+						Min:  missing[len(missing)-1],
+						List: missing,
+					}); IsUnexpectedCloseError(err) {
+						return
+					} else if err != nil {
+						lgr.Error("API: failed to emit history request", zap.Error(err))
+						return
+					}
 				}
 			}
 
@@ -330,6 +331,10 @@ func (h *Handler) handleAPI(w http.ResponseWriter, r *http.Request) {
 
 // handleExternal handles the external API.
 func (h *Handler) handleExternal(w http.ResponseWriter, r *http.Request) {
+	// Acquire the initial notification channel before completing the HTTP 101
+	// upgrade so clients cannot miss a block arriving right after connecting.
+	notify := h.DB.BestBlockNumberNotify()
+
 	conn, err := h.upgrade(w, r)
 	if err != nil {
 		h.lgr.Error("EXTERNAL: failed to upgrade", zap.Error(err))
@@ -337,22 +342,33 @@ func (h *Handler) handleExternal(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
-	notify := h.DB.BestBlockNumberNotify()
+	// Drain incoming frames so WebSocket control frames (close/ping) and client
+	// disconnects are detected promptly while waiting for block notifications.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+
 	for {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-done:
+			return
 		case <-notify:
+			notify = h.DB.BestBlockNumberNotify()
 			bestBlockNumber := h.DB.BestBlockNumber(r.Context())
 			if err := conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf(`{"action":"lastBlock","number":%d}`, bestBlockNumber))); IsUnexpectedCloseError(err) {
-				continue
+				return
 			} else if err != nil {
 				h.lgr.Error("EXTERNAL: failed to write best block message", zap.Int("blockNumber", bestBlockNumber), zap.Error(err))
 				return
 			}
-
-			notify = h.DB.BestBlockNumberNotify()
-			return
 		}
 	}
 }
@@ -367,11 +383,14 @@ func (h *Handler) handlePrimus(w http.ResponseWriter, r *http.Request) {
 	defer conn.Close()
 
 	ready := make(chan struct{})
-	go h.handlePrimusIncoming(conn, ready)
+	done := make(chan struct{})
+	go h.handlePrimusIncoming(conn, ready, done)
 
 	// Wait for "ready" message from client.
 	select {
 	case <-r.Context().Done():
+		return
+	case <-done:
 		return
 	case <-time.After(5 * time.Second):
 		return
@@ -405,6 +424,8 @@ func (h *Handler) handlePrimus(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-done:
+			return
 		case <-ticker.C:
 			if err := conn.WriteJSON(map[string]interface{}{
 				"action": "client-ping",
@@ -427,14 +448,22 @@ func (h *Handler) handlePrimus(w http.ResponseWriter, r *http.Request) {
 				h.lgr.Error("PRIMUS: failed to write JSON", zap.String("action", "charts"), zap.Error(err))
 				return
 			}
-			time.Sleep(1 * time.Second)
+			select {
+			case <-r.Context().Done():
+				return
+			case <-done:
+				return
+			case <-time.After(1 * time.Second):
+			}
 			chartNotify = h.DB.ChartNotify()
 		}
 	}
 }
 
 // handlePrimusIncoming handles incoming pings & emits from primus.
-func (h *Handler) handlePrimusIncoming(conn *Conn, ready chan struct{}) {
+func (h *Handler) handlePrimusIncoming(conn *Conn, ready, done chan struct{}) {
+	defer close(done)
+
 	var readyNotified bool
 	for {
 		_, buf, err := conn.ReadMessage()
@@ -476,19 +505,31 @@ func (h *Handler) handlePrimusIncoming(conn *Conn, ready chan struct{}) {
 				}
 			case "client-pong":
 				if len(msg.Emit) > 1 {
-					data := msg.Emit[1].(map[string]interface{})
-					prevServerTime, err := data["serverTime"].(json.Number).Int64()
+					data, ok := msg.Emit[1].(map[string]interface{})
+					if !ok {
+						h.lgr.Warn("PRIMUS: invalid client-pong payload", zap.String("action", "client-pong"))
+						continue
+					}
+					serverTimeNum, ok := data["serverTime"].(json.Number)
+					if !ok {
+						h.lgr.Warn("PRIMUS: missing or invalid serverTime field", zap.String("action", "client-pong"))
+						continue
+					}
+					prevServerTime, err := serverTimeNum.Int64()
 					if err != nil {
-						h.lgr.Error("PRIMUS: invalid serverTime field", zap.String("action", "client-pong"), zap.Error(err))
+						h.lgr.Warn("PRIMUS: invalid serverTime field", zap.String("action", "client-pong"), zap.Error(err))
+						continue
 					}
 					latency := ClientLatencyMessageData{Latency: (h.DB.Now() - prevServerTime) / 2}
-					if err := emit(conn, "client-latency", latency); err != nil {
+					if err := emit(conn, "client-latency", latency); IsUnexpectedCloseError(err) {
+						return
+					} else if err != nil {
 						h.lgr.Error("PRIMUS: failed to emit client-latency message", zap.Error(err))
 						return
 					}
 				}
 			default:
-				h.lgr.Error("PRIMUS: unknown action", zap.String("action", action))
+				h.lgr.Warn("PRIMUS: unknown action", zap.String("action", action))
 			}
 			continue
 		}
@@ -546,17 +587,31 @@ func (h *Handler) publish(action string, data interface{}) {
 		return
 	}
 
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
+	h.mu.RLock()
+	conns := make([]*Conn, 0, len(h.conns))
 	for conn := range h.conns {
-		if err := conn.WriteMessage(websocket.TextMessage, buf); IsUnexpectedCloseError(err) {
-			continue
-		} else if err != nil {
-			h.lgr.Error("API: failed to write PublishMessage", zap.String("action", action), zap.Error(err))
-			conn.Close()
+		conns = append(conns, conn)
+	}
+	h.mu.RUnlock()
+
+	var failed []*Conn
+	for _, conn := range conns {
+		if err := conn.WriteMessage(websocket.TextMessage, buf); err != nil {
+			if !IsUnexpectedCloseError(err) {
+				h.lgr.Warn("API: failed to write PublishMessage", zap.String("action", action), zap.Error(err))
+			}
+			failed = append(failed, conn)
+		}
+	}
+
+	if len(failed) > 0 {
+		h.mu.Lock()
+		for _, conn := range failed {
 			delete(h.conns, conn)
-			continue
+		}
+		h.mu.Unlock()
+		for _, conn := range failed {
+			_ = conn.Close()
 		}
 	}
 }
@@ -568,6 +623,7 @@ func (h *Handler) upgrade(w http.ResponseWriter, r *http.Request) (*Conn, error)
 	if err != nil {
 		return nil, err
 	}
+	conn.SetReadLimit(MaxMessageSize)
 	return &Conn{Conn: conn}, nil
 }
 
@@ -580,12 +636,14 @@ type Conn struct {
 func (c *Conn) WriteMessage(messageType int, data []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	_ = c.Conn.SetWriteDeadline(time.Now().Add(WriteTimeout))
 	return c.Conn.WriteMessage(messageType, data)
 }
 
 func (c *Conn) WriteJSON(v interface{}) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	_ = c.Conn.SetWriteDeadline(time.Now().Add(WriteTimeout))
 	return c.Conn.WriteJSON(v)
 }
 
@@ -665,15 +723,25 @@ func emit(conn *Conn, args ...interface{}) error {
 	return conn.WriteJSON(map[string]interface{}{"emit": args})
 }
 
-func reverseIntSliceRange(max, min int) []int {
-	assert(max >= min, "reverseIntSliceRange: max must be greater than min")
-	other := make([]int, 0, max-min)
-	for i := max; i >= min; i-- {
-		other = append(other, i)
+func clientIP(r *http.Request) string {
+	if ip := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); net.ParseIP(ip) != nil {
+		return ip
 	}
-	return other
+	return realip.FromRequest(r)
 }
 
 func IsUnexpectedCloseError(err error) bool {
-	return err != nil && (websocket.IsUnexpectedCloseError(err) || strings.Contains(err.Error(), "broken pipe"))
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, websocket.ErrCloseSent) {
+		return true
+	}
+	if websocket.IsUnexpectedCloseError(err) {
+		return true
+	}
+	s := err.Error()
+	return strings.Contains(s, "broken pipe") ||
+		strings.Contains(s, "connection reset by peer") ||
+		strings.Contains(s, "use of closed network connection")
 }
