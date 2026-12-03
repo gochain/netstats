@@ -331,6 +331,10 @@ func (h *Handler) handleAPI(w http.ResponseWriter, r *http.Request) {
 
 // handleExternal handles the external API.
 func (h *Handler) handleExternal(w http.ResponseWriter, r *http.Request) {
+	// Acquire the initial notification channel before completing the HTTP 101
+	// upgrade so clients cannot miss a block arriving right after connecting.
+	notify := h.DB.BestBlockNumberNotify()
+
 	conn, err := h.upgrade(w, r)
 	if err != nil {
 		h.lgr.Error("EXTERNAL: failed to upgrade", zap.Error(err))
@@ -338,12 +342,12 @@ func (h *Handler) handleExternal(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
-	notify := h.DB.BestBlockNumberNotify()
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case <-notify:
+			notify = h.DB.BestBlockNumberNotify()
 			bestBlockNumber := h.DB.BestBlockNumber(r.Context())
 			if err := conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf(`{"action":"lastBlock","number":%d}`, bestBlockNumber))); IsUnexpectedCloseError(err) {
 				return
@@ -351,8 +355,6 @@ func (h *Handler) handleExternal(w http.ResponseWriter, r *http.Request) {
 				h.lgr.Error("EXTERNAL: failed to write best block message", zap.Int("blockNumber", bestBlockNumber), zap.Error(err))
 				return
 			}
-
-			notify = h.DB.BestBlockNumberNotify()
 		}
 	}
 }
