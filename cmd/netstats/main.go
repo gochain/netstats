@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"io/ioutil"
 	"net/http"
 	"os"
 	"strings"
@@ -75,7 +74,23 @@ func run(lgr *zap.Logger, args []string) error {
 	h.DB.Trusted = trusted
 	h.DB.Strict = *strict
 	h.APISecrets = strings.Split(*apiSecret, ",")
-	return http.ListenAndServe(*addr, h)
+
+	// Periodically evict long-inactive nodes from memory.
+	go func() {
+		ticker := time.NewTicker(10 * time.Minute)
+		defer ticker.Stop()
+		for range ticker.C {
+			db.RemoveOldNodes()
+		}
+	}()
+
+	srv := &http.Server{
+		Addr:              *addr,
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	return srv.ListenAndServe()
 }
 
 func readTrustedFile(lgr *zap.Logger, path string) (netstats.TrustedByIP, error) {
@@ -85,7 +100,7 @@ func readTrustedFile(lgr *zap.Logger, path string) (netstats.TrustedByIP, error)
 	}
 
 	trusted := make(netstats.TrustedByIP)
-	if buf, err := ioutil.ReadFile(path); os.IsNotExist(err) && useDefault {
+	if buf, err := os.ReadFile(path); os.IsNotExist(err) && useDefault {
 		lgr.Info("No default trusted file found", zap.String("path", path))
 		return trusted, nil
 	} else if err != nil {
