@@ -238,6 +238,32 @@ func TestHandler(t *testing.T) {
 		if node.Info.IP != "203.0.113.10" {
 			t.Fatalf("expected IP from CF-Connecting-IP, got %q", node.Info.IP)
 		}
+
+		// Malformed CF-Connecting-IP should fall back to X-Forwarded-For/realip.
+		hdrBad := http.Header{}
+		hdrBad.Set("CF-Connecting-IP", "not-an-ip, 1.2.3.4")
+		hdrBad.Set("X-Forwarded-For", "203.0.113.10")
+		apiConn2, _, err := websocket.DefaultDialer.Dial(u, hdrBad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer apiConn2.Close()
+
+		if err := apiConn2.WriteMessage(websocket.TextMessage, []byte(`{"emit":["hello",{"id":"cfnode2","secret":"SECRET"}]}`)); err != nil {
+			t.Fatal(err)
+		} else if _, buf, err := apiConn2.ReadMessage(); err != nil {
+			t.Fatal(err)
+		} else if string(buf) != `{"emit":["ready"]}` {
+			t.Fatalf("unexpected response: %s", buf)
+		}
+
+		node2, err := s.DB.FindNodeByID(ctx, "cfnode2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if node2.Info.IP != "203.0.113.10" {
+			t.Fatalf("expected fallback IP from X-Forwarded-For, got %q", node2.Info.IP)
+		}
 	})
 
 	t.Run("MissingHistoryOnly", func(t *testing.T) {

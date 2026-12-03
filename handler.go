@@ -709,7 +709,7 @@ func emit(conn *Conn, args ...interface{}) error {
 }
 
 func clientIP(r *http.Request) string {
-	if ip := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); ip != "" {
+	if ip := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); net.ParseIP(ip) != nil {
 		return ip
 	}
 	return realip.FromRequest(r)
@@ -722,12 +722,7 @@ func IsUnexpectedCloseError(err error) bool {
 	if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, websocket.ErrCloseSent) {
 		return true
 	}
-	if websocket.IsCloseError(err,
-		websocket.CloseNormalClosure,
-		websocket.CloseGoingAway,
-		websocket.CloseNoStatusReceived,
-		websocket.CloseAbnormalClosure,
-	) || websocket.IsUnexpectedCloseError(err) {
+	if websocket.IsUnexpectedCloseError(err) {
 		return true
 	}
 	s := err.Error()
