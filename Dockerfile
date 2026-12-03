@@ -1,7 +1,7 @@
 
 # Build in a stock Go builder container
 FROM golang:1.23-alpine AS builder
-LABEL org.opencontainers.image.source https://github.com/gochain/netstats
+LABEL org.opencontainers.image.source="https://github.com/gochain/netstats"
 
 RUN apk --no-cache add build-base git gcc linux-headers npm
 

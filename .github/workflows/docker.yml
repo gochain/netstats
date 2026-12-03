@@ -10,18 +10,22 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   packages: write
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
 
@@ -35,26 +39,57 @@ jobs:
     needs: [test]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+
+      - name: Bump version and prepare tags
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "tags=ghcr.io/gochain/netstats:pr-${{ github.event.pull_request.number }}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git config --global user.email "ci@gochain.io"
+          git config --global user.name "CI"
+          version_file="package.json"
+          docker run --rm -v "$PWD:/app" -w /app treeder/bump --filename "$version_file" "$(git log -1 --pretty=%B)"
+          version=$(grep -m1 -Eo "[0-9]+\.[0-9]+\.[0-9]+" "$version_file")
+          major=$(echo "$version" | cut -d. -f1)
+          major_minor=$(echo "$version" | cut -d. -f1,2)
+          echo "Version: $version (major=$major, minor=$major_minor)"
+
+          git add "$version_file"
+          git commit -m "netstats: $version release [skip ci]"
+          git tag -f -a "v$version" -m "version $version"
+          git push origin HEAD:master
+          git push origin "v$version"
+
+          {
+            echo "tags<<EOF"
+            echo "ghcr.io/gochain/netstats:latest"
+            echo "ghcr.io/gochain/netstats:$version"
+            echo "ghcr.io/gochain/netstats:$major_minor"
+            echo "ghcr.io/gochain/netstats:$major"
+            echo "ghcr.io/gochain/netstats:${{ github.sha }}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Login to GitHub Container Registry
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: ${{ github.event_name != 'pull_request' }}
-          tags: |
-            ghcr.io/gochain/netstats:latest
-            ghcr.io/gochain/netstats:${{ github.sha }}
+          tags: ${{ steps.meta.outputs.tags }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
