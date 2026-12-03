@@ -342,9 +342,23 @@ func (h *Handler) handleExternal(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
+	// Drain incoming frames so WebSocket control frames (close/ping) and client
+	// disconnects are detected promptly while waiting for block notifications.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-done:
 			return
 		case <-notify:
 			notify = h.DB.BestBlockNumberNotify()
