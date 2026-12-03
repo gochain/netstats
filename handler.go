@@ -307,9 +307,8 @@ func (h *Handler) handleAPI(w http.ResponseWriter, r *http.Request) {
 
 			// Request only missing history blocks if not requested recently.
 			if d := h.DB.Now() - lastHistoryRequestTime; d > HistoryRequestInterval {
-				lastHistoryRequestTime = h.DB.Now()
-
 				if missing := h.DB.MissingBlockNumbers(r.Context()); len(missing) > 0 {
+					lastHistoryRequestTime = h.DB.Now()
 					if err := emit(conn, "history", RequestHistoryMessageData{
 						Max:  missing[0],
 						Min:  missing[len(missing)-1],
